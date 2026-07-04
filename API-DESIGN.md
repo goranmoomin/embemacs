@@ -1,0 +1,291 @@
+# embemacs API design — host-owned main loop via a fiber
+
+Goal: a Swift/AppKit/SwiftUI app keeps its normal `@main` entry point and
+owns the `[NSApp run]` loop; Emacs runs as a guest component that renders
+into an `NSView`, can be started after launch, and does not park frames on
+the host's stack.
+
+## Why not a pump, and why not a thread
+
+### No pump: Emacs's state lives on the C stack
+
+There is no separate Emacs event loop to pump. The blocking chain:
+
+```
+Frecursive_edit                    emacs.c:2648
+  → command_loop / command_loop_1  keyboard.c:1113/1318
+    → read_char → kbd_buffer_get_event
+      → wait_reading_process_output          ← the idle block
+        → ns_select                nsterm.m:5335
+          → [NSApp run]            nsterm.m:5290  ← parks here
+```
+
+Emacs is a stackful program: a half-typed key sequence is live locals in
+`read_key_sequence`; a minibuffer prompt is a nested `command_loop` on the
+stack; arbitrary Lisp blocks for input at arbitrary depth (`read-event`,
+`sit-for`, `accept-process-output`, `y-or-n-p`). Returning control to a
+host loop while suspended mid-command requires a continuation. Rewriting
+`read_char`/`read_key_sequence`/every blocking Lisp primitive as resumable
+state machines is the async function-coloring problem applied to all of
+Emacs — not a patch.
+
+### No thread: AppKit is affine to the one true main thread
+
+Emacs↔AppKit traffic flows both ways with no seam:
+
+- Emacs→AppKit: redisplay calls the terminal hooks synchronously,
+  mid-Lisp, per glyph run (`ns_draw_glyph_string` nsterm.m:4772,
+  `ns_update_begin`:1075, font metrics during layout). AppKit checks
+  `pthread_main_np()`; there is no "elect another UI thread" on macOS.
+  The port itself degrades off-main: `ns_select` falls back to plain
+  `pselect` when `![NSThread isMainThread]` (nsterm.m:5211).
+- AppKit→Emacs: main-thread-only callbacks need synchronous Lisp/buffer
+  answers: IME (`firstRectForCharacterRange:` :7632,
+  `attributedSubstringFromRange:` :7750), menu construction
+  (`ns_update_menubar` nsmenu.m:111 runs keymap Lisp),
+  `windowShouldClose:` :8176.
+
+Two threads therefore need bidirectional synchronous marshaling with a
+Lisp GIL → ABBA deadlocks (Emacs thread holds Lisp lock, dispatch_syncs
+drawing to main; main sits in menuNeedsUpdate waiting for Lisp). Fixing
+that requires a baton ("only one side runs at a time") — zero parallelism,
+and Emacs's AppKit calls still run on the wrong thread. Emacs's one real
+two-thread port (w32: `w32_msg_worker`, w32fns.c:3930) works only because
+Win32 message queues are per-thread by design; AppKit has no equivalent.
+
+A fiber is exactly the baton model with the thread-identity bug deleted:
+strict host/Emacs alternation, both literally on the main thread.
+
+## The fiber model
+
+Emacs runs on its own stack (a fiber) on the main thread. The single
+choke point where all Emacs blocking converges — `ns_select`'s
+`[NSApp run]` — becomes a stack switch back to the host. Everything
+around it is already asynchronous:
+
+- fds: watched by the existing `fd_handler` pthread (pselect off-main,
+  results signaled back via `ns_send_appdefined`)
+- timeouts: already an `NSTimer` on the main run loop (nsterm.m:5271)
+- input: view callbacks already queue into `hold_event_q` and post an
+  appdefined `NSEvent`
+
+Control flow:
+
+```
+host main(): plain NSApplication; host finishes launching; builds UI
+  embemacs_start(argc, argv)            creates fiber, switches to it
+    fiber: emacs_main -> startup -> frame created in host view
+    fiber: first ns_select -> embfiber_park()   <- switch back
+  embemacs_start returns
+  [NSApp run]                            HOST owns the loop, innermost
+
+steady state, all on the main thread:
+  key press -> host run loop -> EmacsView keyDown -> queue + post appdefined
+  appdefined -> local NSEvent monitor -> embfiber_resume()
+    fiber: ns_select returns -> read_char -> execute command -> redisplay
+    fiber: next ns_select -> embfiber_park()
+  monitor returns -> host loop continues
+```
+
+Reentrancy hazards are identical to stock Emacs: today AppKit callbacks
+run while Emacs is parked inside `ns_select`'s nested `[NSApp run]`; in
+the fiber model they run while Emacs is parked at the yield in
+`ns_select` — the same program point. The existing discipline (queue
+events, defer Lisp) transfers unchanged.
+
+Composability wins over the trampoline:
+- `embemacs_start()` returns; the host's stack stays clean
+- host can refuse to resume (suspend Emacs), and Emacs exit unwinds the
+  fiber, not the process's main frames (v1 still `exit()`s; fixable)
+- debugger stacks and app-termination flow stay sane
+
+## GC-safety invariant
+
+The embedding rule is: no Lisp runs, allocates, or garbage-collects on the
+host stack. `emacs_main` records `stack_bottom` on the fiber stack, so the
+GC must only ever see active Lisp frames on that stack. Host AppKit
+callbacks that need Lisp data use a service call: `embfiber_call_on`
+records a C callback and resumes the parked fiber; `embfiber_park` runs
+pending service callbacks on the fiber stack, then parks again. Service
+callbacks must convert results to non-Lisp C data before returning. They
+must not block: a service body that parks the fiber again leaves the fiber
+inside that body, so `embfiber_call_on` returns `NULL` to the host and
+logs `embemacs: service call blocked on the fiber; result unavailable`, and
+a later resume finishes the body. In short, service bodies must not block,
+and value-returning trampolines get `NULL` results if they do.
+
+There are tripwires at the entry points that would make this unsafe:
+allocation entries (`make_clear_multibyte_string`, `make_float`, `Fcons`,
+`allocate_vectorlike`), eval entries (`eval_sub`, `funcall_general`), and
+GC entry all check the current stack. In fiber mode, if any of these are
+reached from the host stack, Emacs aborts with messages shaped like:
+
+```
+embemacs: Lisp allocation on host stack: Fcons
+embemacs: Lisp entry on host stack: eval_sub
+embemacs: GC on host stack
+```
+
+The AppKit callbacks currently routed through the service-call path are
+those known to need Lisp, Lisp allocation, or redisplay state while AppKit
+may be calling from the host loop: IME and `NSTextInputClient` paths
+(`insertText:`, marked-text updates, selected range, first-rect lookup),
+drawing and layer layout (`drawRect:`, `layoutSublayersOfLayer:`), mouse
+motion/help-echo, scroll and gesture paths, and the embedded view resize
+path. Drag-and-drop and IME composition paths are trampolined where they
+enter these Lisp-sensitive paths, but still need end-to-end coverage.
+
+## Embedded-frame ownership policy
+
+The embedded frame is a view inside a host-owned window. The host owns
+window lifetime, window geometry, z-order, miniaturization, fullscreen
+state, and title. Emacs owns the `EmacsView` and its internal frame
+geometry. Host-window notifications and superview frame changes resync the
+Emacs frame to the host view bounds.
+
+For the embedded frame, operations that would normally control an Emacs
+window do not take over the host window:
+
+- `set-frame-position` and window-position hooks leave host window
+  placement alone.
+- `set-frame-size` and size hooks resync to the host view bounds rather
+  than resizing the host window.
+- `iconify-frame`, `make-frame-invisible`, and `delete-frame` are no-ops
+  at the host-window level; deletion removes Emacs's view and resources
+  without closing the host window.
+- Title changes remain internal to the Emacs frame; the host window title
+  is not retitled by Emacs.
+
+The parent view is consumed by the first frame. Later `make-frame` calls
+create normal Emacs-owned AppKit windows.
+
+## Implementation pieces
+
+1. `src/embfiber.h` / `src/embfiber.c` — internal fiber primitive
+   (arm64/x86_64 context switch, 64 MB stack), `embfiber_park`,
+   `embfiber_resume`, service-call machinery (`embfiber_call_on`), and
+   `embemacs_start`. The 64 MB stack matches the stack size assumptions
+   made by emacs.c's RLIMIT_STACK/emacs_re_safe_alloca logic.
+2. `src/nsterm.m` patches:
+   - `ns_select_1`: `[NSApp run]` -> `embfiber_park()` in fiber mode
+   - `ns_read_socket_1`: same for its `[NSApp run]`
+   - a local NSEvent monitor handles appdefined events: it sets
+     `last_appdefined_event_data`, handles script/dialog cases, defers
+     during modal windows, and resumes the fiber without relying on
+     `EmacsApp`
+   - `EmacsRuntimeHelper` owns `nextappdefined` and is the unconditional
+     target for `fd_handler:`, `timeout_handler:`, and off-main-thread
+     `sendFromMainThread:` posting; `EmacsApp` stays application-level
+   - `ns_term_init`: skip the launch-handshake `[NSApp run]` (:6137 —
+     would hang: `applicationDidFinishLaunching` already fired), skip
+     `[NSApp setDelegate: NSApp]`, skip menu/activation takeover; call
+     the shared `RLIMIT_NOFILE < FD_SETSIZE` clamp helper the delegate uses
+   - embedded-frame window operations enforce the ownership policy above
+3. `src/nsembed.m` / `src/nsembed.h`: `initFrameFromEmacs:` hosts the
+   `EmacsView` inside `embemacs_embed_parent_view`, no `EmacsWindow` for
+   the initial embedded frame. In embed mode the host window delegate is
+   left alone; Emacs observes host-window notifications and its view
+   geometry instead.
+4. Host driver proving composability: `app/embemacs_host.m` uses a
+   plain NSApplication, host-owned app/window delegates, a host-owned run
+   loop, a live host-updated control next to the Emacs view, and the
+   `EMBEMACS_EXTRA_EVAL` test hook.
+
+Portability posture: embfiber flags and checks are always defined, so
+non-NS links can include the headers safely. The embfiber implementation
+body is self-guarded by `HAVE_NS` (or `EMBFIBER_TEST` for the standalone
+unit test), and the nsembed implementation is self-guarded by `HAVE_NS`.
+
+## C API (`emacs/src/embemacs.h`)
+
+```c
+/* Set the NSView that hosts the initial frame.  Before embemacs_start. */
+extern void embemacs_set_embed_parent_view (NSView *parent_view); /* ObjC */
+extern void embemacs_set_embed_parent_view (void *parent_view);   /* C */
+
+/* Set the NSView that hosts the initial frame.  Before embemacs_start. */
+extern void embemacs_set_embed_parent_view (NSView *parent_view); /* ObjC */
+extern void embemacs_set_embed_parent_view (void *parent_view);   /* C */
+
+/* Start Emacs on a fiber.  Main thread only; call after the host app
+   has finished launching and after embemacs_set_embed_parent_view.
+   Performs Emacs startup on the fiber and returns to the caller at
+   Emacs's first idle yield.  The host's own [NSApp run] then drives
+   Emacs via the appdefined-event -> local-monitor -> fiber-resume path.
+
+   Returns an `embemacs_start_result` code (see the enum in
+   embemacs.h): EMBEMACS_OK (0) once the fiber is launched, or a
+   negative EMBEMACS_ERR_* value for a logged precondition / platform /
+   resource failure (EMBEMACS_ERR_WRONG_THREAD,
+   EMBEMACS_ERR_ALREADY_STARTED, EMBEMACS_ERR_NO_PARENT_VIEW,
+   EMBEMACS_ERR_STACK_ALLOC, EMBEMACS_ERR_UNSUPPORTED,
+   EMBEMACS_ERR_INVALID_ARGUMENT, EMBEMACS_ERR_NO_MEMORY).  A nonzero
+   return means Emacs is NOT running; the reference host logs the code,
+   surfaces it in its host label, and does not pretend Emacs is
+   embedded.  */
+extern int embemacs_start (int argc, char **argv);
+
+/* Blocking legacy entry (standalone driver / batch / dumping).  */
+extern int emacs_main (int argc, char **argv);
+```
+
+Future: `embemacs_eval_async(const char *)` (queue Lisp + wake),
+`embemacs_is_ready()`, suspend/resume, multi-frame parent-view frame
+parameter, kill-emacs -> unwind-and-notify instead of exit().
+
+## State flags and instrumentation
+
+`embfiber_active` means the fiber machinery has been launched.
+`embemacs_host_owns_app` is the policy flag used by ns code to avoid
+stealing the host's app delegate, menu, activation, and launch handshake.
+They are intentionally distinct: future non-host-owned fiber experiments
+would still be fiber-active, while legacy blocking/batch paths are neither.
+
+`EmacsRuntimeHelper` is the unconditional target for ns runtime posts such
+as appdefined wakeups, fd notifications, timers, and `sendFromMainThread:`.
+Host-stack callbacks that need Lisp or Lisp allocation use service calls via
+`embfiber_call_on`, so Lisp entry and GC happen on the fiber stack. The
+reference smoke test exercises this path by injecting an extra `--eval`
+form and checking for abort patterns in the host log.
+
+## Swift API sketch (unchanged shape, now honest)
+
+```swift
+@main
+struct MyApp: App {
+    var body: some Scene {
+        WindowGroup { EmacsView() }  // NSViewRepresentable over EmacsHostView
+    }
+}
+```
+
+`EmacsRuntime.start(in:)` = set parent view + `embemacs_start()` on the
+main thread. No trampoline, no dispatch_async, returns immediately-ish
+(after Emacs init runs on the fiber).
+
+## Testing
+
+`make -C emacs/src check-embfiber` covers the low-level fiber switch and
+service-call mechanics, including direct service calls, round-trip
+(park/resume) service calls, and the blocked-service-call case (a service
+body that re-parks returns `NULL` and is finished by a later resume). `app/smoke_test.sh` builds the host and pdump,
+starts the fiber host from `app/build`, verifies startup and host-loop
+liveness by waiting for a timer-driven sentinel eval, and scans the host
+log for host-stack/GC/Lisp-entry tripwire abort patterns. It does not
+cover rendering correctness, IME composition end-to-end, or drag-and-drop
+end-to-end.
+
+## Known v1 limitations
+
+- `kill-emacs` still calls `exit()`.
+- One fiber and one embedded initial frame. Later `make-frame` creates
+  normal Emacs-owned windows, not additional embedded frames.
+- Graceful-termination signals such as SIGTERM/SIGINT are deferred to the
+  fiber before running Lisp cleanup.
+- IME composition and drag-and-drop paths are trampolined where they enter
+  Lisp-sensitive code, but are not exercised end-to-end.
+- Popup menus / modal panels invoked from Lisp run AppKit modal loops on
+  the fiber stack; expected to work (run loops are thread-bound, not
+  stack-bound) but needs testing.
+- Startup (~pdump + normal-top-level) runs synchronously inside
+  `embemacs_start`; brief UI stall on start.
