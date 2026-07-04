@@ -1,0 +1,25 @@
+# all app build outputs live under app/build/
+/app/build/
+
+# app/{etc,lisp,lib-src} are build symlinks into the emacs submodule
+# (etc is needed at dump time for ../etc/DOC; all three make the bare
+# binary in app/build resolve Lisp/etc as an uninstalled build tree).
+# Created by `make -C app links`.
+/app/etc
+/app/lisp
+/app/lib-src
+
+# generated bundles
+/app/embemacs.app
+/app/embemacs_host.app
+
+# emacs build tree (untracked within the submodule)
+/emacs/src/*.o
+/emacs/src/libemacs.dylib
+/emacs/src/emacs
+/emacs/src/temacs
+/emacs/src/*.pdmp
+/emacs/configure
+/emacs/src/Makefile
+/emacs/src/config.h
+/emacs/src/epaths.h
