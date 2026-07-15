@@ -270,7 +270,10 @@ service-call mechanics, including direct service calls, round-trip
 (park/resume) service calls, and the blocked-service-call case (a service
 body that re-parks returns `NULL` and is finished by a later resume). `app/smoke_test.sh` builds the host and pdump,
 starts the fiber host from `app/build`, verifies startup and host-loop
-liveness by waiting for a timer-driven sentinel eval, and scans the host
+liveness by waiting for a timer-driven sentinel eval, exercises subprocess
+and server-socket plumbing (async process filters/sentinels, blocking
+`call-process` on the fiber, `server-start` plus `emacsclient` round trips
+from the shell and from a subprocess of Emacs), and scans the host
 log for host-stack/GC/Lisp-entry tripwire abort patterns. It does not
 cover rendering correctness, IME composition end-to-end, or drag-and-drop
 end-to-end.

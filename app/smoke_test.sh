@@ -3,7 +3,9 @@
 #
 # Builds the host and pdmp, launches embemacs_host from app/build, waits
 # for a timer-driven sentinel eval, posts a real keystroke and asserts it
-# lands in a buffer, probes window resize, sends SIGTERM, and scans the
+# lands in a buffer, probes window resize, probes the subprocess and
+# server-socket paths (async make-process, blocking call-process,
+# server-start + emacsclient round trips), sends SIGTERM, and scans the
 # host log for host-stack/GC/Lisp-entry tripwire abort strings.
 set -u
 
@@ -18,6 +20,10 @@ pid=""
 fail()
 {
   echo "FAIL: $*"
+  if [ -f "$sentinel" ]; then
+    echo "--- sentinel ---"
+    cat "$sentinel"
+  fi
   if [ -f "$log" ]; then
     echo "--- host log ---"
     tail -200 "$log"
@@ -181,6 +187,9 @@ mkdir -p "$build"
 
 make host >/dev/null || fail "host build failed"
 make pdmp >/dev/null || fail "pdmp build failed"
+make -C ../emacs/lib-src emacsclient >/dev/null || fail "emacsclient build failed"
+emacsclient="$PWD/../emacs/lib-src/emacsclient"
+[ -x "$emacsclient" ] || fail "missing emacsclient"
 
 [ -x "$build/embemacs_host" ] || fail "missing build/embemacs_host"
 [ -f "$build/embemacs_host.pdmp" ] || fail "missing build/embemacs_host.pdmp"
@@ -227,6 +236,79 @@ extra_eval='(progn
            (embemacs-smoke-append "keyprobe ok\n")
          (embemacs-smoke-append
           (format "keyprobe miss: %S\n" content))))))
+  ;; Async subprocess probe: filter + sentinel, output in two chunks so
+  ;; the fd-wakeup -> fiber-resume path runs more than once.
+  (defvar embemacs-smoke-async-output "")
+  (run-with-timer
+   3 nil
+   (lambda ()
+     (condition-case err
+         (make-process
+          :name "smoke-async"
+          :command '\''("/bin/sh" "-c" "echo chunk1; sleep 1; echo chunk2")
+          :filter (lambda (_p s)
+                    (setq embemacs-smoke-async-output
+                          (concat embemacs-smoke-async-output s)))
+          :sentinel (lambda (_p event)
+                      (if (and (string-prefix-p "finished" event)
+                               (string-match-p "chunk1" embemacs-smoke-async-output)
+                               (string-match-p "chunk2" embemacs-smoke-async-output))
+                          (embemacs-smoke-append "async-process ok\n")
+                        (embemacs-smoke-append
+                         (format "async-process bad: %S %S\n"
+                                 event embemacs-smoke-async-output)))))
+       (error (embemacs-smoke-append
+               (format "async-process error %S\n" err))))))
+  ;; Synchronous subprocess probe: call-process blocks on the fiber while
+  ;; the host run loop keeps running.
+  (run-with-timer
+   4 nil
+   (lambda ()
+     (condition-case err
+         (with-temp-buffer
+           (let ((status (call-process "/bin/sh" nil t nil
+                                       "-c" "sleep 1; echo call-ok")))
+             (if (and (eq status 0)
+                      (string-match-p "call-ok" (buffer-string)))
+                 (embemacs-smoke-append "call-process ok\n")
+               (embemacs-smoke-append
+                (format "call-process bad: %S %S\n"
+                        status (buffer-string))))))
+       (error (embemacs-smoke-append
+               (format "call-process error %S\n" err))))))
+  ;; Server-socket probe: listen on a unix socket in the work dir; the
+  ;; shell and a spawned emacsclient connect back to it.
+  (run-with-timer
+   3 nil
+   (lambda ()
+     (condition-case err
+         (progn
+           (require '\''server)
+           (setq server-name "smoke")
+           (setq server-socket-dir "'"$work"'/s")
+           (server-start)
+           (embemacs-smoke-append "server-start ok\n"))
+       (error (embemacs-smoke-append
+               (format "server-start error %S\n" err))))))
+  ;; with-editor-shaped round trip: a subprocess of Emacs runs emacsclient,
+  ;; which connects back to this same Emacs'\''s server and evals a form
+  ;; (the shape of magit'\''s commit flow: git -> EDITOR=emacsclient).
+  (run-with-timer
+   6 nil
+   (lambda ()
+     (condition-case err
+         (make-process
+          :name "smoke-client"
+          :command (list "'"$emacsclient"'"
+                         "-s" "'"$work"'/s/smoke"
+                         "--eval"
+                         "(embemacs-smoke-append \"client-roundtrip ok\\n\")")
+          :sentinel (lambda (_p event)
+                      (unless (string-prefix-p "finished" event)
+                        (embemacs-smoke-append
+                         (format "client-exit bad: %S\n" event)))))
+       (error (embemacs-smoke-append
+               (format "client-roundtrip error %S\n" err))))))
   ;; Frame-dimension measure service for the resize probe: a repeating
   ;; timer polls a trigger file and, when present, writes the current
   ;; frame-width/frame-height to a response file and deletes the trigger.
@@ -291,6 +373,21 @@ fi
 
 wait_for_text "set-frame-size ok" 10 || fail "set-frame-size probe failed"
 wait_for_text "visibility ok" 10 || fail "frame visibility probe failed"
+
+# Subprocess and server probes (the paths magit lives on).
+wait_for_text "async-process ok" 15 || fail "async subprocess probe failed"
+wait_for_text "call-process ok" 15 || fail "call-process probe failed"
+wait_for_text "server-start ok" 15 || fail "server-start probe failed"
+
+# Shell-side emacsclient round trip: connect to the embedded Emacs's
+# server socket and evaluate a form.
+client_out=$("$emacsclient" -s "$work/s/smoke" --eval '(+ 1 2)' 2>>"$log") \
+  || fail "emacsclient connect/eval failed"
+[ "$client_out" = "3" ] || fail "emacsclient eval returned '$client_out' (want 3)"
+echo "emacsclient probe: eval round trip ok"
+
+wait_for_text "client-roundtrip ok" 15 \
+  || fail "subprocess->emacsclient->server round trip failed"
 
 if log_has_tripwire; then
   fail "host log contains GC/Lisp-entry abort pattern before SIGTERM"

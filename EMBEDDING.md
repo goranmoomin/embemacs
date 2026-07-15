@@ -80,6 +80,10 @@ app/smoke_test.sh                  # end-to-end host launch + probes
 mechanics. The smoke test builds the fiber host and its pdmp, launches it
 from `app/build`, waits for a timer-driven sentinel eval, posts a real
 keystroke and checks it lands, probes window resize and frame visibility,
-sends SIGTERM, and scans the host log for the host-stack tripwire abort
-strings. See `API-DESIGN.md` for what the smoke test does and does not
-cover.
+exercises the subprocess and server paths (an async `make-process` with
+filter and sentinel, a blocking `call-process`, `server-start` on a unix
+socket, a shell-side `emacsclient --eval` round trip, and a
+subprocess-of-Emacs `emacsclient` round trip in the shape of magit's
+with-editor commit flow), sends SIGTERM, and scans the host log for the
+host-stack tripwire abort strings. See `API-DESIGN.md` for what the smoke
+test does and does not cover.
