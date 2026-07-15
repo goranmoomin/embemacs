@@ -25,6 +25,9 @@ the canonical design reference; this file is only a quick-start pointer.
 - `app/embemacs_host.m` — the recommended fiber host (owns the run loop).
 - `app/embemacs_driver.m` — the legacy blocking driver (also the dump
   driver for `make pdmp`).
+- `app/magit_host.m` — Magit as a native app: a fiber host whose whole
+  UI is the embedded frame running magit-status.
+- `app/magit/init.el` — the bundled init for the Magit app.
 - `app/smoke_test.sh` — the end-to-end check.
 - `API-DESIGN.md` — the design document.
 
@@ -70,6 +73,38 @@ A bundle of the blocking driver is built with `make -C app bundle`; it
 places the binary, `libemacs.dylib`, and `embemacs_driver.pdmp` in
 `Contents/MacOS/` and the `lisp/` and `etc/` resource trees in
 `Contents/Resources/`.
+
+## Magit.app
+
+```
+make -C emacs/src libemacs.dylib emacs
+make -C app vendor
+make -C app magit_bundle
+```
+
+`make -C app vendor` installs magit and its dependencies
+(magit-section, with-editor, llama, cond-let; transient and seq are
+core) into `app/vendor/elpa` with the standalone emacs and
+package.el, from GNU ELPA and NonGNU ELPA; packages are byte-compiled
+at install time, network access is needed on first run, and deleting
+`app/vendor` re-vendors from scratch. `make -C app magit_bundle`
+builds `Magit.app`: `Contents/MacOS/` gets `magit_host`,
+`libemacs.dylib`, `magit_host.pdmp`, and `emacsclient`;
+`Contents/Resources/` gets the `lisp`, `etc`, and `elpa` trees plus
+`magit-init.el`; and the `Info.plist` declares a `public.folder`
+document type so repositories can be dropped on the app icon.
+
+The app resolves a repository directory from `MAGIT_DIR`, the first
+CLI argument, a Finder-opened or dock-dropped folder, or an
+NSOpenPanel, then runs `magit-status` on it; dropping a folder on the
+running app opens another `magit-status` via `embemacs_eval_async`.
+The window title tracks the Emacs frame title through the title
+callback. Pressing `q` in the status buffer, closing the window, and
+Cmd-Q all route through `(save-buffers-kill-emacs)`, and app
+termination happens from the exit callback. Commit and other
+with-editor flows use the bundled `emacsclient` as `EDITOR`, connecting
+back into the embedded Emacs's server. `make -C app magit` builds just
+the bare binary plus pdmp, runnable from `app/build` for development.
 
 ## Verifying
 

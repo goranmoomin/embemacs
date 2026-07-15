@@ -111,8 +111,13 @@ callbacks must convert results to non-Lisp C data before returning. They
 must not block: a service body that parks the fiber again leaves the fiber
 inside that body, so `embfiber_call_on` returns `NULL` to the host and
 logs `embemacs: service call blocked on the fiber; result unavailable`, and
-a later resume finishes the body. In short, service bodies must not block,
-and value-returning trampolines get `NULL` results if they do.
+a later resume finishes the body. After Emacs has exited and the fiber
+has finished, host-stack service calls likewise return `NULL` (logged
+once as `embemacs: service call after fiber exit; result unavailable`),
+since AppKit keeps delivering redraws and notifications to the defunct
+embedded view until the host tears it down. In short, service bodies
+must not block, and value-returning trampolines get `NULL` results if
+they do.
 
 There are tripwires at the entry points that would make this unsafe:
 allocation entries (`make_clear_multibyte_string`, `make_float`, `Fcons`,
@@ -316,8 +321,10 @@ main thread. No trampoline, no dispatch_async, returns immediately-ish
 
 `make -C emacs/src check-embfiber` covers the low-level fiber switch and
 service-call mechanics, including direct service calls, round-trip
-(park/resume) service calls, and the blocked-service-call case (a service
-body that re-parks returns `NULL` and is finished by a later resume). `app/smoke_test.sh` builds the host and pdump,
+(park/resume) service calls, the blocked-service-call case (a service
+body that re-parks returns `NULL` and is finished by a later resume),
+and the after-exit case (service calls after the fiber finishes return
+`NULL`). `app/smoke_test.sh` builds the host and pdump,
 starts the fiber host from `app/build`, verifies startup and host-loop
 liveness by waiting for a timer-driven sentinel eval, exercises subprocess
 and server-socket plumbing (async process filters/sentinels, blocking

@@ -26,6 +26,13 @@ HOST      := embemacs_host
 HOSTAPP   := $(HOST).app
 HOSTDIR   := $(CURDIR)/$(HOSTAPP)
 
+# Magit as a native app: magit_host.m -> magit_host, bundled as Magit.app
+# with the vendored packages and the bundled init from magit/init.el.
+MAGIT     := magit_host
+MAGITAPP  := Magit.app
+MAGITDIR  := $(CURDIR)/$(MAGITAPP)
+VENDOR    := $(CURDIR)/vendor/elpa
+
 CC        ?= cc
 CFLAGS    := -fobjc-arc -I$(SRC) -Wall -Wextra -g
 # libemacs.dylib has install_name @rpath/libemacs.dylib; the binaries sit
@@ -36,8 +43,9 @@ LDFLAGS   := -framework AppKit -framework Foundation \
 
 DRIVER_BIN := $(BUILD)/$(DRIVER)
 HOST_BIN   := $(BUILD)/$(HOST)
+MAGIT_BIN  := $(BUILD)/$(MAGIT)
 
-.PHONY: all bundle host host_bundle driver pdmp clean run
+.PHONY: all bundle host host_bundle driver magit magit_bundle vendor pdmp clean run
 
 all: bundle host
 
@@ -54,9 +62,29 @@ $(DRIVER_BIN): $(BUILD)/$(DRIVER).o $(DYLIB)
 $(HOST_BIN): $(BUILD)/$(HOST).o $(DYLIB)
 	$(CC) $(CFLAGS) -o $@ $(BUILD)/$(HOST).o $(DYLIB) $(LDFLAGS)
 
-# Convenience aliases for the two binaries.
+$(MAGIT_BIN): $(BUILD)/$(MAGIT).o $(DYLIB)
+	$(CC) $(CFLAGS) -o $@ $(BUILD)/$(MAGIT).o $(DYLIB) $(LDFLAGS)
+
+# Convenience aliases for the binaries.
 driver: $(DRIVER_BIN)
 host: $(HOST_BIN)
+magit: $(MAGIT_BIN) $(BUILD)/$(MAGIT).pdmp
+
+# Vendor magit and its dependencies into vendor/elpa with the standalone
+# emacs (byte-compiled at install time by package.el).  Network access on
+# first run; delete vendor/ to re-vendor.
+vendor: $(VENDOR)
+$(VENDOR):
+	@$(MAKE) -C $(SRC) emacs.pdmp
+	@echo "  ELPA  install magit -> vendor/elpa"
+	@cd $(SRC) && ./emacs -Q --batch --eval \
+	    "(progn (require 'package) \
+	            (setq package-user-dir \"$(VENDOR)\") \
+	            (add-to-list 'package-archives \
+	                         '(\"nongnu\" . \"https://elpa.nongnu.org/nongnu/\")) \
+	            (package-initialize) \
+	            (package-refresh-contents) \
+	            (package-install 'magit))"
 
 # Shared recipe for the two .app bundles.  Args:
 #   $(1) = bundle dir (APPDIR or HOSTDIR)
@@ -95,6 +123,17 @@ endef
 # discover it via argv0-basename.pdmp.
 host_bundle: $(HOST_BIN) $(BUILD)/$(HOST).pdmp
 	$(call make_bundle,$(HOSTDIR),$(HOST),dev.embemacs.host,embemacs host,)
+
+# Magit.app: the fiber host magit_host plus the vendored packages, the
+# bundled init, and emacsclient (for with-editor commit flows).  Declares
+# a folder document type so repositories can be dropped on the app.
+magit_bundle: $(MAGIT_BIN) $(BUILD)/$(MAGIT).pdmp $(VENDOR)
+	@$(MAKE) -C $(EMACS)/lib-src emacsclient
+	$(call make_bundle,$(MAGITDIR),$(MAGIT),dev.embemacs.magit,Magit,'  <key>CFBundleDocumentTypes</key><array><dict><key>LSItemContentTypes</key><array><string>public.folder</string></array><key>CFBundleTypeRole</key><string>Viewer</string></dict></array>')
+	@echo "  COPY  magit-init.el elpa/ emacsclient"
+	@cp magit/init.el $(MAGITDIR)/Contents/Resources/magit-init.el
+	@cp -R $(VENDOR) $(MAGITDIR)/Contents/Resources/elpa
+	@cp $(EMACS)/lib-src/emacsclient $(MAGITDIR)/Contents/MacOS/emacsclient
 
 # Bundle of the blocking driver.  Depends on the driver binary explicitly
 # (not just transitively through the pdmp) and on the re-dumped pdmp (NOT
@@ -137,9 +176,12 @@ $(BUILD)/$(DRIVER).pdmp: $(DRIVER_BIN) $(DYLIB) | links
 	@mv $(BUILD)/emacs.pdmp $(BUILD)/$(DRIVER).pdmp
 	@rm -f $(BUILD)/emacs $(BUILD)/emacs-*
 
-# Both binaries link the same libemacs.dylib, so they share one fingerprint;
-# the host image is just a hardlink of the driver image.
+# All binaries link the same libemacs.dylib, so they share one fingerprint;
+# the host and magit images are hardlinks of the driver image.
 $(BUILD)/$(HOST).pdmp: $(BUILD)/$(DRIVER).pdmp
+	@ln -f $(BUILD)/$(DRIVER).pdmp $@ || cp -p $(BUILD)/$(DRIVER).pdmp $@
+
+$(BUILD)/$(MAGIT).pdmp: $(BUILD)/$(DRIVER).pdmp
 	@ln -f $(BUILD)/$(DRIVER).pdmp $@ || cp -p $(BUILD)/$(DRIVER).pdmp $@
 
 run: bundle
@@ -147,4 +189,4 @@ run: bundle
 	@$(APPDIR)/Contents/MacOS/$(DRIVER)
 
 clean:
-	rm -rf $(APPDIR) $(HOSTDIR) $(BUILD)
+	rm -rf $(APPDIR) $(HOSTDIR) $(MAGITDIR) $(BUILD)

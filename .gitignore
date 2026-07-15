@@ -12,6 +12,10 @@
 # generated bundles
 /app/embemacs.app
 /app/embemacs_host.app
+/app/Magit.app
+
+# vendored elisp packages (installed by `make -C app vendor`)
+/app/vendor/
 
 # emacs build tree (untracked within the submodule)
 /emacs/src/*.o
