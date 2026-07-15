@@ -5,8 +5,10 @@
 # for a timer-driven sentinel eval, posts a real keystroke and asserts it
 # lands in a buffer, probes window resize, probes the subprocess and
 # server-socket paths (async make-process, blocking call-process,
-# server-start + emacsclient round trips), sends SIGTERM, and scans the
-# host log for host-stack/GC/Lisp-entry tripwire abort strings.
+# server-start + emacsclient round trips), probes the host-side
+# async-eval API (embemacs_eval_async and the result-callback variant),
+# sends SIGTERM, and scans the host log for host-stack/GC/Lisp-entry
+# tripwire abort strings.
 set -u
 
 cd "$(dirname "$0")"
@@ -94,6 +96,20 @@ wait_for_text()
       wait "$pid" 2>/dev/null || true
       pid=""
       fail "host exited before sentinel text: $1"
+    fi
+    sleep 1
+    count=$((count + 1))
+  done
+  return 1
+}
+
+# Wait up to $2 seconds for $1 to appear in the host log.
+wait_for_log_text()
+{
+  count=0
+  while [ $count -lt "$2" ]; do
+    if grep -F "$1" "$log" >/dev/null 2>&1; then
+      return 0
     fi
     sleep 1
     count=$((count + 1))
@@ -326,7 +342,14 @@ extra_eval='(progn
 
 # @executable_path resolves libemacs.dylib next to the binary, so
 # DYLD_LIBRARY_PATH is redundant and omitted.
-EMBEMACS_EXTRA_EVAL="$extra_eval" "$build/embemacs_host" >"$log" 2>&1 &
+# The async-eval hooks are queued by the host 2s after start: the
+# fire-and-forget form writes to the sentinel and then signals (proving
+# eval errors are caught and logged); the result form's printed value
+# comes back through the host's result callback.
+EMBEMACS_EXTRA_EVAL="$extra_eval" \
+EMBEMACS_ASYNC_EVAL='(progn (embemacs-smoke-append "async-eval ok\n") (error "smoke async error"))' \
+EMBEMACS_RESULT_EVAL='(+ 40 2)' \
+"$build/embemacs_host" >"$log" 2>&1 &
 pid=$!
 
 wait_for_file 30 || fail "timed out waiting for sentinel"
@@ -388,6 +411,14 @@ echo "emacsclient probe: eval round trip ok"
 
 wait_for_text "client-roundtrip ok" 15 \
   || fail "subprocess->emacsclient->server round trip failed"
+
+# Host-side async-eval probes.
+wait_for_text "async-eval ok" 15 || fail "embemacs_eval_async probe failed"
+wait_for_log_text "embemacs: eval error: smoke async error" 10 \
+  || fail "embemacs_eval_async error was not logged"
+wait_for_log_text "embemacs eval result: success=1 value=42" 10 \
+  || fail "embemacs_eval_async_with_result probe failed"
+echo "async-eval probes: queued eval, error logging, result callback ok"
 
 if log_has_tripwire; then
   fail "host log contains GC/Lisp-entry abort pattern before SIGTERM"

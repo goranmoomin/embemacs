@@ -18,12 +18,24 @@
         that proves the host loop stays live, set the embed parent view,
         then call embemacs_start() which returns at Emacs's first idle.
 
-   Tests may append one --eval form by setting EMBEMACS_EXTRA_EVAL.  */
+   Tests may append one --eval form by setting EMBEMACS_EXTRA_EVAL, and
+   may exercise the post-start async-eval API by setting
+   EMBEMACS_ASYNC_EVAL and/or EMBEMACS_RESULT_EVAL (queued 2s after
+   start; the result-callback variant logs its outcome).  */
 
 #import <AppKit/AppKit.h>
 #include <assert.h>
 #include <stdlib.h>
 #include "embemacs.h"
+
+/* Result callback for the EMBEMACS_RESULT_EVAL test hook.  Logs in a
+   greppable form; runs on the main thread, on the Emacs fiber stack.  */
+static void
+host_eval_result (bool success, const char *result, void *context)
+{
+  (void)context;
+  NSLog (@"embemacs eval result: success=%d value=%s", (int) success, result);
+}
 
 @interface FiberHostWindowDelegate : NSObject <NSWindowDelegate>
 @end
@@ -180,6 +192,25 @@
         [hostWindow makeFirstResponder:subview];
         break;
       }
+
+  /* Async-eval test hooks: queue the forms well after startup so they
+     exercise the steady-state wake path, not startup argv.  */
+  const char *async_eval = getenv ("EMBEMACS_ASYNC_EVAL");
+  const char *result_eval = getenv ("EMBEMACS_RESULT_EVAL");
+  if ((async_eval != NULL && async_eval[0] != '\0')
+      || (result_eval != NULL && result_eval[0] != '\0'))
+    [NSTimer scheduledTimerWithTimeInterval:2.0
+                                    repeats:NO
+                                      block:^(NSTimer *t) {
+        (void)t;
+        if (async_eval != NULL && async_eval[0] != '\0')
+          NSLog (@"embemacs_eval_async returned %d",
+                 embemacs_eval_async (async_eval));
+        if (result_eval != NULL && result_eval[0] != '\0')
+          NSLog (@"embemacs_eval_async_with_result returned %d",
+                 embemacs_eval_async_with_result (result_eval,
+                                                  host_eval_result, NULL));
+      }];
 
   NSLog (@"NSApp class is %@", NSStringFromClass ([NSApp class]));
   NSLog (@"host window delegate still host-owned: %@",

@@ -225,13 +225,37 @@ extern void embemacs_set_embed_parent_view (void *parent_view);   /* C */
    embedded.  */
 extern int embemacs_start (int argc, char **argv);
 
+/* Result callback for embemacs_eval_async_with_result.  Runs on the
+   main thread, on the Emacs fiber stack, once the queued expression
+   has been evaluated.  SUCCESS is false on error; RESULT is the
+   prin1-printed value (or error description), UTF-8, valid only for
+   the duration of the call.  Must return promptly, must not block or
+   call Lisp, but may queue further embemacs_eval_async* requests.  */
+typedef void (*embemacs_eval_callback) (bool success, const char *result,
+                                        void *context);
+
+/* Queue LISP, one Lisp expression in UTF-8 string form (wrap several
+   forms in progn), for evaluation on the Emacs fiber at the command
+   loop's next timer check: timer-function semantics, promptly when
+   Emacs is idle, after the current command or blocking call
+   otherwise.  Errors are caught and, with no callback, logged to
+   stderr.  Main thread only; requires a started, still-running
+   embedded Emacs.  Returns EMBEMACS_OK when queued, else a negative
+   EMBEMACS_ERR_* code such as EMBEMACS_ERR_NOT_RUNNING.  */
+extern int embemacs_eval_async (const char *lisp);
+
+/* As embemacs_eval_async, but deliver the printed result or error
+   description to CALLBACK with CONTEXT instead of logging it.  */
+extern int embemacs_eval_async_with_result (const char *lisp,
+                                            embemacs_eval_callback callback,
+                                            void *context);
+
 /* Blocking legacy entry (standalone driver / batch / dumping).  */
 extern int emacs_main (int argc, char **argv);
 ```
 
-Future: `embemacs_eval_async(const char *)` (queue Lisp + wake),
-`embemacs_is_ready()`, suspend/resume, multi-frame parent-view frame
-parameter, kill-emacs -> unwind-and-notify instead of exit().
+Future: `embemacs_is_ready()`, suspend/resume, multi-frame parent-view
+frame parameter, kill-emacs -> unwind-and-notify instead of exit().
 
 ## State flags and instrumentation
 
@@ -273,8 +297,10 @@ starts the fiber host from `app/build`, verifies startup and host-loop
 liveness by waiting for a timer-driven sentinel eval, exercises subprocess
 and server-socket plumbing (async process filters/sentinels, blocking
 `call-process` on the fiber, `server-start` plus `emacsclient` round trips
-from the shell and from a subprocess of Emacs), and scans the host
-log for host-stack/GC/Lisp-entry tripwire abort patterns. It does not
+from the shell and from a subprocess of Emacs), probes the host async-eval
+API (a queued expression running on the fiber, eval-error catching and
+logging, and a result-callback round trip), and scans the host log for
+host-stack/GC/Lisp-entry tripwire abort patterns. It does not
 cover rendering correctness, IME composition end-to-end, or drag-and-drop
 end-to-end.
 
