@@ -20,8 +20,8 @@ the canonical design reference; this file is only a quick-start pointer.
 
 - `emacs/src/embemacs.h` — the public C API (`embemacs_start`,
   `embemacs_set_embed_parent_view`, `embemacs_eval_async` /
-  `embemacs_eval_async_with_result`, and the legacy/blocking
-  `emacs_main`).
+  `embemacs_eval_async_with_result`, the ready/title/exit notification
+  callback setters, and the legacy/blocking `emacs_main`).
 - `app/embemacs_host.m` — the recommended fiber host (owns the run loop).
 - `app/embemacs_driver.m` — the legacy blocking driver (also the dump
   driver for `make pdmp`).
@@ -88,6 +88,9 @@ socket, a shell-side `emacsclient --eval` round trip, and a
 subprocess-of-Emacs `emacsclient` round trip in the shape of magit's
 with-editor commit flow), exercises the host async-eval API via the
 EMBEMACS_ASYNC_EVAL / EMBEMACS_RESULT_EVAL hooks (a queued eval, error
-logging, and a result-callback round trip), sends SIGTERM, and scans
-the host log for the host-stack tripwire abort strings. See
-`API-DESIGN.md` for what the smoke test does and does not cover.
+logging, and a result-callback round trip), checks the notification
+callbacks (the ready callback firing after startup and the title
+callback reporting a rename), sends SIGTERM and confirms it exits
+through the host exit callback, and scans the host log for the
+host-stack tripwire abort strings. See `API-DESIGN.md` for what the
+smoke test does and does not cover.

@@ -40,9 +40,6 @@ host_eval_result (bool success, const char *result, void *context)
 @interface FiberHostWindowDelegate : NSObject <NSWindowDelegate>
 @end
 
-@implementation FiberHostWindowDelegate
-@end
-
 /* Host-owned app delegate.  Proves Emacs does not take the delegate in
    fiber mode (Emacs must not steal it, since the host owns [NSApp run]).  */
 @interface FiberHostAppDelegate : NSObject <NSApplicationDelegate>
@@ -53,9 +50,84 @@ host_eval_result (bool success, const char *result, void *context)
 @property (nonatomic, strong) NSTimer *tickTimer;
 @property (nonatomic, strong) FiberHostWindowDelegate *hostWindowDelegate;
 @property (nonatomic, assign) NSRect lastHostBounds;
+@property (nonatomic, assign) BOOL emacsRunning;
+@property (nonatomic, assign) BOOL emacsExited;
+@end
+
+/* Notification callbacks.  All run on the main thread, on the Emacs
+   fiber stack: log (greppable by tests), and return promptly.  */
+
+static void
+host_emacs_ready (void *context)
+{
+  (void)context;
+  NSLog (@"embemacs ready");
+}
+
+static void
+host_emacs_title (const char *title, void *context)
+{
+  FiberHostAppDelegate *self = (__bridge FiberHostAppDelegate *) context;
+  NSString *str = [NSString stringWithUTF8String:title];
+
+  NSLog (@"embemacs title: %s", title);
+  if (str != nil)
+    [self.window setTitle:str];
+}
+
+static void
+host_emacs_exit (int exit_code, void *context)
+{
+  FiberHostAppDelegate *self = (__bridge FiberHostAppDelegate *) context;
+
+  NSLog (@"embemacs exited: code=%d", exit_code);
+  self.emacsExited = YES;
+  /* Emacs is gone; defer app termination to the host run loop (this
+     callback is Emacs's final act on the fiber stack).  */
+  dispatch_async (dispatch_get_main_queue (), ^{
+      if (exit_code == 0)
+        [NSApp terminate:nil];
+      else
+        exit (exit_code);
+    });
+}
+
+/* True while Emacs should decide quit policy (graceful-quit gate for
+   window close and Cmd-Q / app termination).  */
+static BOOL
+host_emacs_owns_quit (void)
+{
+  FiberHostAppDelegate *app = (FiberHostAppDelegate *)[NSApp delegate];
+
+  return [app isKindOfClass:[FiberHostAppDelegate class]]
+    && app.emacsRunning && !app.emacsExited;
+}
+
+@implementation FiberHostWindowDelegate
+
+- (BOOL)windowShouldClose:(NSWindow *)sender
+{
+  (void)sender;
+  if (!host_emacs_owns_quit ())
+    return YES;
+  NSLog (@"host: window close routed to save-buffers-kill-emacs");
+  embemacs_eval_async ("(save-buffers-kill-emacs)");
+  return NO;
+}
+
 @end
 
 @implementation FiberHostAppDelegate
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
+{
+  (void)sender;
+  if (!host_emacs_owns_quit ())
+    return NSTerminateNow;
+  NSLog (@"host: termination routed to save-buffers-kill-emacs");
+  embemacs_eval_async ("(save-buffers-kill-emacs)");
+  return NSTerminateCancel;
+}
 
 - (void)layoutHostViews
 {
@@ -142,6 +214,14 @@ host_eval_result (bool success, const char *result, void *context)
   /* Tell the ns port to create its EmacsView inside our host view.  */
   embemacs_set_embed_parent_view (emacsHost);
 
+  /* Register notification callbacks before starting Emacs, so even an
+     exit during startup is reported.  With the exit callback set,
+     kill-emacs terminates the fiber and notifies us instead of calling
+     exit(); the ready and title callbacks feed the host UI.  */
+  embemacs_set_ready_callback (host_emacs_ready, (__bridge void *) self);
+  embemacs_set_title_callback (host_emacs_title, (__bridge void *) self);
+  embemacs_set_exit_callback (host_emacs_exit, (__bridge void *) self);
+
   /* Build argv for Emacs: executable path first (for pdump/discovery),
      then quiet-startup flags.  */
   NSString *exePath = [[NSBundle mainBundle] executablePath];
@@ -174,6 +254,7 @@ host_eval_result (bool success, const char *result, void *context)
      is NOT running; do not pretend it is embedded.  */
   int rc = embemacs_start (argc, (char **) argv_emacs);
   NSLog (@"embemacs_start returned %d", rc);
+  self.emacsRunning = (rc == EMBEMACS_OK);
   if (rc != EMBEMACS_OK)
     {
       [self.label setTextColor:[NSColor systemRedColor]];

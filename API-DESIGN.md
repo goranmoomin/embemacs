@@ -154,7 +154,8 @@ window do not take over the host window:
   at the host-window level; deletion removes Emacs's view and resources
   without closing the host window.
 - Title changes remain internal to the Emacs frame; the host window title
-  is not retitled by Emacs.
+  is not retitled by Emacs, though the change is reported to the host
+  through the title callback so the host can retitle its own window.
 
 The parent view is consumed by the first frame. Later `make-frame` calls
 create normal Emacs-owned AppKit windows.
@@ -250,6 +251,30 @@ extern int embemacs_eval_async_with_result (const char *lisp,
                                             embemacs_eval_callback callback,
                                             void *context);
 
+/* Host notification callbacks: main thread, on the Emacs fiber stack;
+   must return promptly, not block, not call Lisp.  Setters are main
+   thread only, callable before or after embemacs_start; NULL clears.  */
+
+/* Fires once, at the first command-loop timer check after startup
+   completes (after-init-time is set).  */
+typedef void (*embemacs_ready_callback) (void *context);
+extern int embemacs_set_ready_callback (embemacs_ready_callback callback,
+                                        void *context);
+
+/* Fires when the embedded frame's title/name changes.  TITLE is the
+   UTF-8 title the host may apply to its own window.  */
+typedef void (*embemacs_title_callback) (const char *title, void *context);
+extern int embemacs_set_title_callback (embemacs_title_callback callback,
+                                        void *context);
+
+/* Fires as Emacs's final act in kill-emacs, after kill-emacs-hook,
+   auto-save, and subprocess shutdown.  With this set, kill-emacs does
+   NOT exit(); after the callback returns the fiber terminates
+   permanently and control returns to the host run loop.  */
+typedef void (*embemacs_exit_callback) (int exit_code, void *context);
+extern int embemacs_set_exit_callback (embemacs_exit_callback callback,
+                                       void *context);
+
 /* Blocking legacy entry (standalone driver / batch / dumping).  */
 extern int emacs_main (int argc, char **argv);
 ```
@@ -299,14 +324,20 @@ and server-socket plumbing (async process filters/sentinels, blocking
 `call-process` on the fiber, `server-start` plus `emacsclient` round trips
 from the shell and from a subprocess of Emacs), probes the host async-eval
 API (a queued expression running on the fiber, eval-error catching and
-logging, and a result-callback round trip), and scans the host log for
-host-stack/GC/Lisp-entry tripwire abort patterns. It does not
-cover rendering correctness, IME composition end-to-end, or drag-and-drop
-end-to-end.
+logging, and a result-callback round trip), checks the ready/title/exit
+notification callbacks (the ready callback firing after startup, the
+title callback reporting a set-frame-name rename, and SIGTERM exiting
+through the host exit callback with Emacs's real exit code), and scans
+the host log for host-stack/GC/Lisp-entry tripwire abort patterns. It
+does not cover rendering correctness, IME composition end-to-end, or
+drag-and-drop end-to-end.
 
 ## Known v1 limitations
 
-- `kill-emacs` still calls `exit()`.
+- `kill-emacs` calls `exit()` only when no host exit callback is
+  registered; with one registered it notifies the host and terminates
+  the fiber instead, and restarting Emacs in the same process is not
+  supported.
 - One fiber and one embedded initial frame. Later `make-frame` creates
   normal Emacs-owned windows, not additional embedded frames.
 - Graceful-termination signals such as SIGTERM/SIGINT are deferred to the

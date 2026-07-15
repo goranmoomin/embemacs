@@ -7,8 +7,9 @@
 # server-socket paths (async make-process, blocking call-process,
 # server-start + emacsclient round trips), probes the host-side
 # async-eval API (embemacs_eval_async and the result-callback variant),
-# sends SIGTERM, and scans the host log for host-stack/GC/Lisp-entry
-# tripwire abort strings.
+# checks the ready/title/exit notification callbacks (SIGTERM now exits
+# through the host exit callback), and scans the host log for
+# host-stack/GC/Lisp-entry tripwire abort strings.
 set -u
 
 cd "$(dirname "$0")"
@@ -347,13 +348,17 @@ extra_eval='(progn
 # eval errors are caught and logged); the result form's printed value
 # comes back through the host's result callback.
 EMBEMACS_EXTRA_EVAL="$extra_eval" \
-EMBEMACS_ASYNC_EVAL='(progn (embemacs-smoke-append "async-eval ok\n") (error "smoke async error"))' \
+EMBEMACS_ASYNC_EVAL='(progn (embemacs-smoke-append "async-eval ok\n") (set-frame-name "smoke-title") (error "smoke async error"))' \
 EMBEMACS_RESULT_EVAL='(+ 40 2)' \
 "$build/embemacs_host" >"$log" 2>&1 &
 pid=$!
 
 wait_for_file 30 || fail "timed out waiting for sentinel"
 wait_for_text "startup ok" 10 || fail "timed out waiting for startup sentinel"
+
+# Ready notification: fires at the first timer check after startup.
+wait_for_log_text "embemacs ready" 10 || fail "ready callback did not fire"
+echo "ready callback: fired"
 
 # Keystroke probe: post after *scratch* is prepared (4s timer), before the
 # 9s check.  Reports pass/skip; a missed char is only a warning because
@@ -420,6 +425,12 @@ wait_for_log_text "embemacs eval result: success=1 value=42" 10 \
   || fail "embemacs_eval_async_with_result probe failed"
 echo "async-eval probes: queued eval, error logging, result callback ok"
 
+# Title notification: the async-eval form renamed the embedded frame;
+# Emacs must report it to the host instead of retitling the host window.
+wait_for_log_text "embemacs title: smoke-title" 10 \
+  || fail "title callback did not fire"
+echo "title callback: fired"
+
 if log_has_tripwire; then
   fail "host log contains GC/Lisp-entry abort pattern before SIGTERM"
 fi
@@ -445,8 +456,16 @@ done
 wait "$pid" 2>/dev/null
 rc=$?
 pid=""
-[ $rc -eq 0 ] || fail "host exited with status $rc after SIGTERM"
+# SIGTERM makes Emacs run (kill-emacs 15), like stock Emacs; the host's
+# exit callback propagates that code as the process exit status.
+[ $rc -eq 15 ] || fail "host exited with status $rc after SIGTERM (want 15)"
 wait_for_text "kill-hook ok" 5 || fail "kill-emacs-hook did not run after SIGTERM"
+
+# Exit notification: kill-emacs must have gone through the host exit
+# callback (fiber terminated, host-driven termination), not exit().
+grep -F "embemacs exited: code=15" "$log" >/dev/null \
+  || fail "exit callback did not fire before termination"
+echo "exit callback: fired (host-driven termination)"
 
 if log_has_tripwire; then
   fail "host log contains GC/Lisp-entry abort pattern after SIGTERM"
