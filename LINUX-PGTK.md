@@ -86,11 +86,14 @@ callback.
 
 - `embfiber.[ch]` is enabled for PGTK as well as NS.  Fiber/host state used by
   allocation tripwires is thread-local so Lisp worker threads do not inherit
-  the main thread's parked state.
+  the main thread's parked state.  In embedded mode worker-thread waits bypass
+  the host-owned default `GMainContext` and use plain `pselect`.
 - `embemacs.c` shares startup, async eval, ready/title/exit callbacks, argument
   copying, and exit-unwind behavior between Cocoa and PGTK.
 - SIGTERM, SIGHUP, and SIGINT received on the host stack are deferred and
-  wake the fiber through the nonblocking pipe before Lisp cleanup runs.
+  wake the fiber through the nonblocking pipe before Lisp cleanup runs.  The
+  pipe remains open for process lifetime so source teardown cannot race a
+  signal-handler write.
 - The x86_64 Linux embfiber object and sample host are compiled with
   `-fcf-protection=none`; the hand-written stack switch does not switch Intel
   CET shadow-stack state.  `embemacs_start` also queries the runtime SHSTK
@@ -146,11 +149,12 @@ The smoke test starts a software-rendered headless Sway compositor, forces
 - a host GLib timer remains live under the host-owned top-level loop;
 - async eval queued from the host stack reaches the fiber;
 - `sleep-for`, an asynchronous subprocess with `accept-process-output`, a
-  Lisp worker thread doing allocations, and blocking `call-process` all
-  survive fiber park/resume;
+  Lisp worker thread that waits and allocates, and blocking `call-process`
+  all survive fiber park/resume;
 - a host layout resize produces a different, nonzero Emacs frame allocation;
-- post-attach size/position requests and a second normal frame do not break
-  the embedded frame;
+- post-attach size/position requests, toolbar toggles, host-owned window
+  parameters (`icon-type`, `sticky`, `undecorated`, `z-group`), and a second
+  normal frame do not break the embedded frame;
 - SIGTERM runs Emacs cleanup on the fiber and reaches the exit callback;
 - no Lisp/GC host-stack tripwire or recursive-main-context warning appears.
 
@@ -190,7 +194,9 @@ WebSocket path `websockify`.
 - PGTK modal menus/dialogs run nested GTK loops on the fiber.  Basic frames,
   resize, process I/O, async eval, and termination are covered; IME,
   drag-and-drop, clipboard, and all modal paths still need deeper interactive
-  coverage.
+  coverage.  Tooltip frames parented to the embedded frame have no Emacs-owned
+  `GtkWindow` transient parent, so a Wayland compositor controls their
+  placement.
 - PGTK and `fd_set` retain the existing `FD_SETSIZE` constraint for queried
   GLib descriptors; oversized descriptors are rejected with `EINVAL` rather
   than passed to `FD_SET`.

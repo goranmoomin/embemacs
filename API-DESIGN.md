@@ -253,10 +253,10 @@ extern void embemacs_set_embed_parent_widget (GtkWidget *parent_widget);
    resource failure (EMBEMACS_ERR_WRONG_THREAD,
    EMBEMACS_ERR_ALREADY_STARTED, EMBEMACS_ERR_NO_EMBED_PARENT,
    EMBEMACS_ERR_STACK_ALLOC, EMBEMACS_ERR_UNSUPPORTED,
-   EMBEMACS_ERR_INVALID_ARGUMENT, EMBEMACS_ERR_NO_MEMORY).  A nonzero
-   return means Emacs is NOT running; the reference host logs the code,
-   surfaces it in its host label, and does not pretend Emacs is
-   embedded.  */
+   EMBEMACS_ERR_INVALID_ARGUMENT, EMBEMACS_ERR_NO_MEMORY,
+   EMBEMACS_ERR_BACKEND).  A nonzero return means Emacs is NOT running; the
+   reference host logs the code, surfaces it in its host label, and does not
+   pretend Emacs is embedded.  */
 extern int embemacs_start (int argc, char **argv);
 
 /* Result callback for embemacs_eval_async_with_result.  Runs on the

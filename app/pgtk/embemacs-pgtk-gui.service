@@ -1,3 +1,4 @@
+# VM-specific demo unit for the exe.dev checkout path and user.
 [Unit]
 Description=embemacs PGTK/Wayland noVNC demo
 After=network.target

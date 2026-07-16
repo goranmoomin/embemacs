@@ -82,7 +82,8 @@ exit_callback (int exit_code, void *context)
   (void) context;
   emacs_exit_code = exit_code;
   fputs ("embemacs-pgtk: exit callback\n", stderr);
-  g_idle_add (quit_host_loop, NULL);
+  if (getenv ("EMBEMACS_PGTK_KEEP_HOST_AFTER_EXIT") == NULL)
+    g_main_loop_quit (host_loop);
 }
 
 static void
@@ -165,6 +166,7 @@ host_button_clicked (GtkButton *button, gpointer data)
              "(worker "
               "(make-thread "
                "(lambda () "
+                 "(sleep-for 0.1) "
                  "(dotimes (i 10000) (list i)) "
                  "'worker-ok) "
                "\"embemacs-worker\"))) "
@@ -320,6 +322,13 @@ main (int argc, char **argv)
         "(set-frame-position nil 25 25) "
         "(tool-bar-mode 1) "
         "(tool-bar-mode -1) "
+        "(set-frame-parameter nil 'icon-type t) "
+        "(set-frame-parameter nil 'sticky t) "
+        "(set-frame-parameter nil 'sticky nil) "
+        "(set-frame-parameter nil 'undecorated t) "
+        "(set-frame-parameter nil 'undecorated nil) "
+        "(set-frame-parameter nil 'z-group 'above) "
+        "(set-frame-parameter nil 'z-group nil) "
         "(let ((other (make-frame "
                        "'((name . \"embemacs secondary frame\") "
                          "(visibility . nil))))) "
