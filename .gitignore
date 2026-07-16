@@ -9,6 +9,12 @@
 /app/lisp
 /app/lib-src
 
+# Linux PGTK sample outputs and uninstalled runtime links.
+/app/pgtk/build/
+/app/pgtk/etc
+/app/pgtk/lisp
+/app/pgtk/lib-src
+
 # generated bundles
 /app/embemacs.app
 /app/embemacs_host.app

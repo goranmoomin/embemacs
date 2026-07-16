@@ -1,15 +1,24 @@
 # embemacs
 
-embemacs is an experimental macOS/AppKit embedding of GNU Emacs
-31.0.90. The patched Emacs tree lives in `emacs/`; the small host drivers
-and workflow helpers live in `app/`.
+embemacs is an experimental macOS/AppKit and Linux/PGTK embedding of GNU
+Emacs 31.0.90.  The patched Emacs tree lives in `emacs/`; host drivers and
+workflow helpers live in `app/`.
 
-The embedding model is **fiber mode**: a normal AppKit host owns its
+The macOS embedding model is **fiber mode**: a normal AppKit host owns its
 `NSApplication`, window/delegate objects, and the top-level `[NSApp run]`
 loop. It sets an embed parent `NSView` and calls `embemacs_start` on the
 main thread after launch. Emacs runs on a main-thread fiber and returns
 to the host at the first idle wait; later AppKit events resume the fiber
 through the ns port's application-defined event path.
+
+The Linux model uses the same **returning main-thread fiber** shape: the host
+creates an ordinary GTK window and a dedicated `GtkContainer`, calls
+`embemacs_set_embed_parent_widget`, and calls `embemacs_start`.  The first
+PGTK frame is reparented into that container on Wayland.  A high-priority
+GLib/epoll select gate resumes Emacs before normal GTK sources dispatch, so
+GTK callbacks that touch Lisp remain on the fiber while the host owns the
+top-level `GMainLoop`.  See `LINUX-PGTK.md` for design, build, GUI, and
+limitations.
 
 The design, the GC-safety invariant and host-stack tripwires, the
 embedded-frame ownership policy, the portability posture, and the known
@@ -18,20 +27,39 @@ the canonical design reference; this file is only a quick-start pointer.
 
 ## Key files
 
-- `emacs/src/embemacs.h` — the public C API (`embemacs_start`,
-  `embemacs_set_embed_parent_view`, `embemacs_eval_async` /
-  `embemacs_eval_async_with_result`, the ready/title/exit notification
-  callback setters, and the legacy/blocking `emacs_main`).
+- `emacs/src/embemacs.h` — the public C API (shared fiber startup,
+  async eval and callbacks, backend parent setters, and blocking
+  `emacs_main` for drivers/dumping).
 - `app/embemacs_host.m` — the recommended fiber host (owns the run loop).
 - `app/embemacs_driver.m` — the legacy blocking driver (also the dump
   driver for `make pdmp`).
 - `app/magit_host.m` — Magit as a native app: a fiber host whose whole
   UI is the embedded frame running magit-status.
 - `app/magit/init.el` — the bundled init for the Magit app.
-- `app/smoke_test.sh` — the end-to-end check.
+- `app/smoke_test.sh` — the macOS end-to-end check.
+- `app/pgtk/embemacs_pgtk_host.c` — Linux PGTK/Wayland sample host.
+- `app/pgtk/smoke_test.sh` — Linux headless Wayland end-to-end check.
+- `LINUX-PGTK.md` — Linux architecture, build, GUI, and limitations.
 - `API-DESIGN.md` — the design document.
 
-## Building
+## Linux PGTK/Wayland
+
+The Linux build is out-of-tree and uses position-independent objects for
+`libemacs.so`.  After configuring `emacs/build-pgtk` as documented in
+`LINUX-PGTK.md`:
+
+```
+make -C emacs/build-pgtk/src libemacs.so emacs
+make -C app/pgtk all
+dbus-run-session -- app/pgtk/smoke_test.sh
+```
+
+`make -C app/pgtk all` builds a minimal dump driver and the GTK sample,
+copies `libemacs.so` beside them, and creates pdumps whose fingerprints match
+the shared library.  The live GUI service uses a software-rendered headless
+Sway compositor, wayvnc, and noVNC on port 6080.
+
+## macOS building
 
 The library build follows the same idea as Emacs's Android `libemacs.so`:
 link the Emacs objects into a shared library (`libemacs.dylib`) and load a

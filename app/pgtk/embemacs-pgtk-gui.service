@@ -1,0 +1,17 @@
+[Unit]
+Description=embemacs PGTK/Wayland noVNC demo
+After=network.target
+
+[Service]
+Type=simple
+User=exedev
+Group=exedev
+WorkingDirectory=/home/exedev/embemacs/app/pgtk
+Environment=HOME=/home/exedev
+ExecStart=/home/exedev/embemacs/app/pgtk/run_wayland_novnc.sh
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

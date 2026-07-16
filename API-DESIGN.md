@@ -1,9 +1,9 @@
 # embemacs API design — host-owned main loop via a fiber
 
-Goal: a Swift/AppKit/SwiftUI app keeps its normal `@main` entry point and
-owns the `[NSApp run]` loop; Emacs runs as a guest component that renders
-into an `NSView`, can be started after launch, and does not park frames on
-the host's stack.
+Goal: a native AppKit or GTK host keeps its normal entry point and owns the
+platform top-level GUI loop; Emacs runs as a guest component that renders into
+an `NSView` or same-process `GtkContainer`, can be started after host GUI
+initialization, and never parks host frames on its own C stack.
 
 ## Why not a pump, and why not a thread
 
@@ -95,8 +95,9 @@ events, defer Lisp) transfers unchanged.
 
 Composability wins over the trampoline:
 - `embemacs_start()` returns; the host's stack stays clean
-- host can refuse to resume (suspend Emacs), and Emacs exit unwinds the
-  fiber, not the process's main frames (v1 still `exit()`s; fixable)
+- host can refuse to resume (suspend Emacs), and with an exit callback
+  `kill-emacs` terminates the fiber and notifies the host instead of exiting
+  the process
 - debugger stacks and app-termination flow stay sane
 
 ## GC-safety invariant
@@ -198,32 +199,59 @@ create normal Emacs-owned AppKit windows.
    `EMBEMACS_EXTRA_EVAL` test hook.
 
 Portability posture: embfiber flags and checks are always defined, so
-non-NS links can include the headers safely. The embfiber implementation
-body is self-guarded by `HAVE_NS` (or `EMBFIBER_TEST` for the standalone
-unit test), and the nsembed implementation is self-guarded by `HAVE_NS`.
+non-NS links can include the headers safely.  The native stack-switch body is
+compiled for `HAVE_NS`, `HAVE_PGTK`, or `EMBFIBER_TEST` only on x86_64 and
+AArch64; the Linux returning API is unsupported on other architectures.
+Backend implementations remain self-guarded.
+
+## Linux PGTK/Wayland implementation
+
+The Linux port extends the same returning main-thread fiber model to PGTK.
+A GTK host supplies a same-process `GtkContainer` through
+`embemacs_set_embed_parent_widget`, calls `embemacs_start`, and then owns the
+top-level `GMainLoop`.  PGTK builds the first frame normally and reparents
+its complete GTK content hierarchy into the host container.
+
+The PGTK wait choke point is `xg_select`.  It already combines Emacs
+process/input descriptors with GLib's descriptors and timeout.  In fiber
+mode, a Linux epoll-backed, high-priority custom `GSource` watches that
+union plus a signal-safe wake pipe and a `timerfd` for deadlines.  The host
+loop dispatches the gate before ordinary GTK sources; the gate resumes Emacs,
+and `xg_select` performs the normal GLib dispatch on the fiber stack.  This
+reuses PGTK's callback code without allowing key, scroll, touch, IME, theme,
+or menu callbacks that allocate Lisp to run on the host stack.
+
+The default context's ordinary callbacks are therefore delegated to the
+fiber even though the host owns the top-level loop.  Host code should enter
+Lisp only through `embemacs_eval_async*` and must not install a source above
+the gate priority that manipulates Emacs state.  Full implementation,
+build, testing, and limitations are in `LINUX-PGTK.md`.
 
 ## C API (`emacs/src/embemacs.h`)
 
 ```c
-/* Set the NSView that hosts the initial frame.  Before embemacs_start. */
+/* Set the NSView that hosts the initial ns frame.  Before embemacs_start. */
 extern void embemacs_set_embed_parent_view (NSView *parent_view); /* ObjC */
 extern void embemacs_set_embed_parent_view (void *parent_view);   /* C */
 
-/* Set the NSView that hosts the initial frame.  Before embemacs_start. */
-extern void embemacs_set_embed_parent_view (NSView *parent_view); /* ObjC */
-extern void embemacs_set_embed_parent_view (void *parent_view);   /* C */
+/* Set the GtkContainer that hosts the initial PGTK frame.  Before
+   embemacs_start. */
+extern void embemacs_set_embed_parent_widget (GtkWidget *parent_widget);
 
-/* Start Emacs on a fiber.  Main thread only; call after the host app
-   has finished launching and after embemacs_set_embed_parent_view.
+/* Start embedded Emacs on a main-thread fiber.  Call after the host GUI
+   has initialized and after setting the backend parent widget/view.
+   On AppKit, the host's [NSApp run] resumes through appdefined events.
+   On PGTK, the host's GMainLoop resumes through the high-priority select
+   gate described above.
    Performs Emacs startup on the fiber and returns to the caller at
-   Emacs's first idle yield.  The host's own [NSApp run] then drives
-   Emacs via the appdefined-event -> local-monitor -> fiber-resume path.
+   Emacs's first idle yield.  The platform host loop then drives Emacs via
+   the backend wake gate described above.
 
    Returns an `embemacs_start_result` code (see the enum in
    embemacs.h): EMBEMACS_OK (0) once the fiber is launched, or a
    negative EMBEMACS_ERR_* value for a logged precondition / platform /
    resource failure (EMBEMACS_ERR_WRONG_THREAD,
-   EMBEMACS_ERR_ALREADY_STARTED, EMBEMACS_ERR_NO_PARENT_VIEW,
+   EMBEMACS_ERR_ALREADY_STARTED, EMBEMACS_ERR_NO_EMBED_PARENT,
    EMBEMACS_ERR_STACK_ALLOC, EMBEMACS_ERR_UNSUPPORTED,
    EMBEMACS_ERR_INVALID_ARGUMENT, EMBEMACS_ERR_NO_MEMORY).  A nonzero
    return means Emacs is NOT running; the reference host logs the code,
@@ -256,9 +284,12 @@ extern int embemacs_eval_async_with_result (const char *lisp,
                                             embemacs_eval_callback callback,
                                             void *context);
 
-/* Host notification callbacks: main thread, on the Emacs fiber stack;
-   must return promptly, not block, not call Lisp.  Setters are main
-   thread only, callable before or after embemacs_start; NULL clears.  */
+/* Host notification callbacks: main thread, synchronously on the Emacs
+   fiber stack; must return promptly, not block, not call Lisp.  Queued evals
+   run at a later timer check.  Setters are main-thread-only and NULL clears.
+   Callback/context storage is borrowed until cleared or exit.  Register the
+   one-shot ready callback before embemacs_start; late registration is not
+   retroactive.  */
 
 /* Fires once, at the first command-loop timer check after startup
    completes (after-init-time is set).  */
@@ -284,8 +315,8 @@ extern int embemacs_set_exit_callback (embemacs_exit_callback callback,
 extern int emacs_main (int argc, char **argv);
 ```
 
-Future: `embemacs_is_ready()`, suspend/resume, multi-frame parent-view
-frame parameter, kill-emacs -> unwind-and-notify instead of exit().
+Future: `embemacs_is_ready()`, suspend/resume, and a multi-frame parent-view
+frame parameter.
 
 ## State flags and instrumentation
 
